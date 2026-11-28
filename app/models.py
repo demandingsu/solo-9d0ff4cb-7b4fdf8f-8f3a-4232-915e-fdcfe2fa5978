@@ -170,3 +170,13 @@ class PiecesOut(BaseModel):
 class HealthOut(BaseModel):
     status: Annotated[str, Field(examples=["ok"])]
     version: str
+
+
+class PlanCacheStatsOut(BaseModel):
+    """补装计算观测值：同一组陶件状态只保留一轮计算结果。"""
+
+    rounds: int = Field(description="实际执行补装计算的轮次（陶件状态变化才增加）")
+    cache_hits: int = Field(description="直接取已有各档结果的查询/调容量次数")
+    selection_computations: int = Field(
+        description="累计候选温度选件计算次数；每轮每个候选温度最多一次"
+    )

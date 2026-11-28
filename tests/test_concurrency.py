@@ -200,6 +200,12 @@ def test_concurrent_query_is_consistent(tmp_path):
                         errors.append("count mismatch")
                     if state["recommendation"]["resulting_used_slots"] > state["capacity"]:
                         errors.append("recommendation over capacity")
+                    loaded_ids = {p["id"] for p in state["loaded_pieces"]}
+                    rec_ids = {p["id"] for p in state["recommendation"]["pieces"]}
+                    if loaded_ids & rec_ids:
+                        errors.append("recommendation contains already-loaded piece")
+                    if any(p["loaded"] for p in state["recommendation"]["pieces"]):
+                        errors.append("recommendation piece marked loaded")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             futures = [pool.submit(load_one, i) for i in range(1, 31)]

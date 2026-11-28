@@ -6,9 +6,11 @@ import itertools
 import random
 
 from app.domain import (
+    MAX_CAPACITY,
     PieceRecord,
     common_temperature,
     plan_backfill,
+    plan_backfill_tiers,
     slot_usage,
     validate_load,
 )
@@ -221,3 +223,87 @@ def test_recommendation_when_nothing_fits():
     assert plan.pieces == ()
     assert plan.additional_slots == 0
     assert plan.resulting_temperature == (1180, 1220)
+
+
+def _selection_key(plan):
+    return (
+        tuple(p.id for p in plan.pieces),
+        plan.additional_slots,
+        plan.new_test_tiles,
+        plan.resulting_temperature,
+    )
+
+
+def test_tiers_match_full_solve_on_every_capacity():
+    """同一组陶件状态的所有容量档，与逐档全量求解逐项一致。"""
+    rng = random.Random(20261128)
+    for _ in range(40):
+        loaded = [
+            PieceRecord(
+                **{
+                    **piece(
+                        1000 + i,
+                        rng.randint(1, 5),
+                        rng.choice(["A", "B", "C"]),
+                        rng.randint(1100, 1160),
+                        0,
+                    ).__dict__,
+                    "temp_max": rng.randint(1180, 1240),
+                    "loaded": True,
+                    "loaded_at": "x",
+                    "load_order": i + 1,
+                }
+            )
+            for i in range(rng.randint(0, 3))
+        ]
+        if loaded and common_temperature(loaded)[0] > common_temperature(loaded)[1]:
+            continue
+        candidates = [
+            piece(
+                2000 + i,
+                rng.randint(1, 5),
+                rng.choice(["A", "B", "C", "D"]),
+                lo := rng.randint(1100, 1300),
+                lo + rng.randint(0, 80),
+            )
+            for i in range(rng.randint(0, 10))
+        ]
+        usage = slot_usage(loaded).total
+        tiers = plan_backfill_tiers(loaded, candidates, MAX_CAPACITY)
+        assert tiers.selection_computations <= tiers.temperature_points
+        for capacity in range(usage, MAX_CAPACITY + 1):
+            assert _selection_key(tiers.for_capacity(capacity)) == _selection_key(
+                plan_backfill(loaded, candidates, capacity)
+            ), (loaded, candidates, capacity)
+
+
+def test_tiers_smaller_capacity_never_reuses_larger_plan():
+    loaded = [piece(1, 2, "A", 1180, 1220, True, 1)]  # 占 3 格
+    candidates = [piece(2 + i, 1, "B", 1200, 1240) for i in range(6)]
+    tiers = plan_backfill_tiers(loaded, candidates, MAX_CAPACITY)
+    wide = tiers.for_capacity(30)
+    assert wide.additional_slots == 6 + 1  # 六件 + B 试片
+    tight = tiers.for_capacity(3)  # 已满：直接为空名单，不沿用宽档建议
+    assert tight.pieces == () and tight.additional_slots == 0
+    assert tight.resulting_temperature == (1180, 1220)
+    # 中间档独立成立：余 4 格 -> 三件 B + 试片
+    mid = tiers.for_capacity(7)
+    assert len(mid.pieces) == 3
+    assert mid.additional_slots == 4
+    assert wide.pieces != mid.pieces
+
+
+def test_tiers_count_selection_once_per_temperature():
+    loaded = [piece(1, 2, "A", 1100, 1300, True, 1)]
+    candidates = [
+        piece(2, 1, "B", 1150, 1200),
+        piece(3, 1, "C", 1200, 1250),
+        piece(4, 1, "D", 1250, 1300),
+    ]
+    tiers = plan_backfill_tiers(loaded, candidates, MAX_CAPACITY)
+    # 候选温度：已装下限 1100 与落在其内的 1150/1200/1250，共 4 个。
+    assert tiers.temperature_points == 4
+    # 1100 没有候选可装（各件下限都更高），不触发选件；其余 3 个温度各只算一次，
+    # 与 28 个容量档位无关。
+    assert tiers.selection_computations == 3
+    assert len(tiers.plans) == MAX_CAPACITY - 3 + 1

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import threading
+
 from . import repository
 from .domain import (
+    MAX_CAPACITY,
     MAX_PIECES,
     BackfillPlan,
+    BackfillPlanTiers,
     PieceRecord,
     SlotUsage,
     common_temperature,
-    plan_backfill,
+    plan_backfill_tiers,
     slot_usage,
     validate_load,
 )
@@ -88,9 +92,54 @@ def _range(pair: tuple[int, int] | None) -> TemperatureRange | None:
     return TemperatureRange(min=pair[0], max=pair[1])
 
 
+class _PlanCache:
+    """只保留「当前一组陶件状态」的一轮补装计算结果。
+
+    同一组已装/未装件下，调容量不会改变陶件状态，因此键相同、直接复用
+    各档结果；登记、入窑或卸窑改变任一陶件状态后，旧结果整组丢弃，避免
+    建议与响应中的陶件状态不一致。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._key: tuple[tuple[PieceRecord, ...], tuple[PieceRecord, ...]] | None = None
+        self._tiers: BackfillPlanTiers | None = None
+        self.rounds = 0
+        self.hits = 0
+        self.selection_computations = 0
+
+    def get(
+        self, loaded: list[PieceRecord], unloaded: list[PieceRecord]
+    ) -> BackfillPlanTiers:
+        key = (tuple(loaded), tuple(unloaded))
+        with self._lock:
+            if key == self._key and self._tiers is not None:
+                self.hits += 1
+                return self._tiers
+            tiers = plan_backfill_tiers(loaded, unloaded, MAX_CAPACITY)
+            self._key = key
+            self._tiers = tiers
+            self.rounds += 1
+            self.selection_computations += tiers.selection_computations
+            return tiers
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "rounds": self.rounds,
+                "cache_hits": self.hits,
+                "selection_computations": self.selection_computations,
+            }
+
+
 class KilnService:
     def __init__(self, db: repository.Database) -> None:
         self.db = db
+        self._plans = _PlanCache()
+
+    def plan_stats(self) -> dict[str, int]:
+        """补装计算统计：轮次、直接取档次数、候选温度选件计算次数。"""
+        return self._plans.stats()
 
     # ------------------------------------------------------------------ 写入
     def register_pieces(self, payloads: list[PieceCreate]) -> BatchPiecesOut:
@@ -164,6 +213,7 @@ class KilnService:
                 )
             if capacity != current:
                 repository.set_capacity(conn, capacity)
+        # 陶件状态未变，直接复用本轮各档计算结果，不重新选件。
         return self.get_kiln()
 
     def reset(self) -> KilnOut:
@@ -197,7 +247,9 @@ class KilnService:
     ) -> KilnOut:
         usage: SlotUsage = slot_usage(loaded)
         temperature = common_temperature(loaded)
-        plan: BackfillPlan = plan_backfill(loaded, unloaded, capacity)
+        # 一轮计算覆盖全部容量档；同一组陶件状态下只算一次，调容量直接取档。
+        tiers = self._plans.get(loaded, unloaded)
+        plan: BackfillPlan = tiers.for_capacity(capacity)
         first_ids = _first_glaze_ids(loaded)
         # 补装后仍由「该釉首件」带试片：已装首件优先，其次补装顺序中的首件。
         recommended_first_ids = _recommended_first_ids(loaded, plan.pieces)

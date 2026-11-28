@@ -23,6 +23,7 @@ from .models import (
     PieceBatchCreate,
     PieceCreate,
     PiecesOut,
+    PlanCacheStatsOut,
 )
 from .service import KilnService
 
@@ -40,8 +41,12 @@ DESCRIPTION = """
   且入窑后仍有共用温度。
 - 任何拒绝都会完整保留原有装窑记录。
 - 查询同时给出已装件、使总件数最多的补装名单与补装后的共用温区。
+- 补装建议一轮覆盖全部合法容量档（已占用格到 30）；同一组陶件状态下反复
+  调整容量只取对应档结果，不重新选件。调小容量后上一档建议若已装不下，
+  直接换成该档自己的名单；登记/入窑/卸窑后建议随新的陶件状态重算。
 
-**演示步骤**：`POST /pieces` 登记 → `POST /kiln/load` 确认入窑 → `GET /kiln` 查看状态与补装建议。
+**演示步骤**：`POST /pieces` 登记 → `POST /kiln/load` 确认入窑 → `GET /kiln` 查看状态与补装建议
+→ `PUT /kiln/capacity` 来回调容量 → `GET /kiln/plan-cache` 查看选件计算次数。
 """
 
 PieceBody = PieceCreate | PieceBatchCreate | list[PieceCreate]
@@ -192,6 +197,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
     )
     def load_kiln(body: LoadRequest) -> LoadResult:
         return service.load(body.piece_ids)
+
+    @app.get(
+        "/kiln/plan-cache",
+        response_model=PlanCacheStatsOut,
+        tags=["查询"],
+        summary="补装计算统计（轮次 / 直接取档次数 / 选件计算次数）",
+    )
+    def plan_cache() -> PlanCacheStatsOut:
+        return PlanCacheStatsOut(**service.plan_stats())
 
     @app.put(
         "/kiln/capacity",

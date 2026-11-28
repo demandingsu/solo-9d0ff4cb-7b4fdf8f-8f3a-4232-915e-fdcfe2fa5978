@@ -223,3 +223,85 @@ def test_reset_releases_loaded_pieces_but_keeps_registration(client):
     assert body["loaded_piece_count"] == 0
     assert body["registered_piece_count"] == 1
     assert body["used_slots"] == 0
+
+
+def _tier_scan(client, capacities):
+    """依次调整容量，记录每档建议与档位。"""
+    out = {}
+    for cap in capacities:
+        r = client.put("/kiln/capacity", json={"capacity": cap})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        rec = body["recommendation"]
+        assert body["used_slots"] + rec["additional_slots"] <= body["capacity"]
+        out[cap] = (
+            tuple(p["id"] for p in rec["pieces"]),
+            rec["additional_slots"],
+            rec["resulting_temperature"],
+        )
+    return out
+
+
+def test_capacity_switch_reuses_tiers_and_refreshes_after_load(client):
+    base = add(client, code="BASE", slots=2, glaze="A", temp_min=1180, temp_max=1220)
+    assert load(client, [base["id"]]).status_code == 200
+    for i in range(4):
+        add(client, code=f"A{i}", slots=2, glaze="A", temp_min=1180, temp_max=1220)
+    for i in range(4):
+        add(client, code=f"B{i}", slots=1, glaze="B", temp_min=1200, temp_max=1240)
+
+    # 第一轮：同组陶件状态，连续调整容量只取对应档结果。
+    first = _tier_scan(client, [30, 20, 12, 6, 30, 12])
+    assert first[30] != first[12], "不同档位的建议应各自独立"
+    # 容量 6：已占 3 格，余 3 格；两件 1 格的 B 加一块新试片恰好 3 格（2 件）。
+    # 三件 2 格的 A 需 6 格，放不下；该档必须给出 2 件而不是沿用 30 格时的名单。
+    assert len(first[6][0]) == 2
+    assert first[6][1] == 3
+    assert first[6][0] == (6, 7)  # 先登记的 B0、B1
+
+    # 查询与调容量不改变陶件状态：同一轮结果，不应重新选件。
+    stats = client.get("/kiln/plan-cache").json()
+    assert stats["rounds"] == 1
+    assert stats["cache_hits"] == 5  # 6 次取档中仅首次触发计算
+    selections = stats["selection_computations"]
+    assert selections <= 2  # 候选温度只有「已装下限 1180」和 B 的 1200
+
+    # 入窑改变陶件状态：下一轮计算必须重算，并且建议与已装件一致。
+    ids = list(first[30][0])[:2]
+    assert load(client, ids).status_code == 200
+    after = client.get("/kiln").json()
+    stats2 = client.get("/kiln/plan-cache").json()
+    assert stats2["rounds"] == 2
+    loaded_ids = {p["id"] for p in after["loaded_pieces"]}
+    assert set(ids) <= loaded_ids
+    assert not loaded_ids & {p["id"] for p in after["recommendation"]["pieces"]}
+    assert after["used_slots"] + after["recommendation"]["additional_slots"] <= after["capacity"]
+
+    # 容量调小到刚够当前占用：上一档建议已装不下，必须给出空名单而非沿用。
+    used = after["used_slots"]
+    tight = client.put("/kiln/capacity", json={"capacity": used}).json()
+    assert tight["recommendation"]["piece_count"] == 0
+    assert tight["recommendation"]["additional_slots"] == 0
+    # 再调大：直接取该档结果，且与全量求解一致。
+    widened = client.put("/kiln/capacity", json={"capacity": 30}).json()
+    assert widened["recommendation"]["piece_count"] >= tight["recommendation"]["piece_count"]
+    stats3 = client.get("/kiln/plan-cache").json()
+    assert stats3["rounds"] == 2  # 只调容量不触发新一轮计算
+
+
+def test_recommendation_tracks_temperature_after_reset(client):
+    a = add(client, slots=2, glaze="A", temp_min=1180, temp_max=1220)
+    b = add(client, slots=2, glaze="B", temp_min=1200, temp_max=1240)
+    c = add(client, slots=2, glaze="C", temp_min=1300, temp_max=1400)
+    assert load(client, [a["id"]]).status_code == 200
+    before = client.get("/kiln").json()["recommendation"]
+    assert [p["id"] for p in before["pieces"]] == [b["id"]]
+    assert client.post("/kiln/reset").status_code == 200
+    after = client.get("/kiln").json()
+    # 卸窑后建议必须相对新的已装集合（空窑）计算，不能沿用旧一轮结果。
+    assert after["loaded_pieces"] == []
+    ids = {p["id"] for p in after["recommendation"]["pieces"]}
+    # a/b 温区交集 1200–1220；再加 c（1300–1400）交集为空，故最多两件。
+    assert len(ids) == 2
+    assert c["id"] not in ids
+    assert after["recommendation"]["resulting_temperature"] == {"min": 1200, "max": 1220}
