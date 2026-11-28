@@ -1,0 +1,15 @@
+services:
+  kiln:
+    build: .
+    image: pottery-kiln-api:local
+    container_name: pottery-kiln-api
+    ports:
+      - "8000:8000"
+    environment:
+      KILN_DB_PATH: /data/kiln.db
+    volumes:
+      - kiln-data:/data
+    restart: unless-stopped
+
+volumes:
+  kiln-data:
